@@ -1,0 +1,177 @@
+version: '3.9'
+
+services:
+  # ─── API (NestJS) ──────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.dev
+    container_name: ugcbuilder-api
+    ports:
+      - '3000:3000'
+      - '9229:9229' # debug port
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - uploads_tmp:/tmp/ugcbuilder
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://ugcuser:ugcpassword@postgres:5432/ugcbuilder
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_FORCE_PATH_STYLE: 'true'
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_started
+    command: npm run start:dev
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── BullMQ Worker ─────────────────────────────────────────────────────────
+  worker:
+    build:
+      context: .
+      dockerfile: infrastructure/docker/Dockerfile.dev
+    container_name: ugcbuilder-worker
+    volumes:
+      - .:/app
+      - /app/node_modules
+      - uploads_tmp:/tmp/ugcbuilder
+    env_file: .env
+    environment:
+      DATABASE_URL: postgresql://ugcuser:ugcpassword@postgres:5432/ugcbuilder
+      REDIS_URL: redis://redis:6379
+      S3_ENDPOINT: http://minio:9000
+      S3_FORCE_PATH_STYLE: 'true'
+      AWS_ACCESS_KEY_ID: minioadmin
+      AWS_SECRET_ACCESS_KEY: minioadmin
+    depends_on:
+      - api
+      - redis
+      - postgres
+    command: npm run start:worker
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── PostgreSQL ────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: ugcbuilder-postgres
+    ports:
+      - '5432:5432'
+    environment:
+      POSTGRES_USER: ugcuser
+      POSTGRES_PASSWORD: ugcpassword
+      POSTGRES_DB: ugcbuilder
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./infrastructure/docker/postgres/init.sql:/docker-entrypoint-initdb.d/init.sql
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U ugcuser -d ugcbuilder']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── Redis ─────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: ugcbuilder-redis
+    ports:
+      - '6379:6379'
+    command: redis-server --appendonly yes --requirepass ''
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ['CMD', 'redis-cli', 'ping']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── MinIO (S3-compatible local storage) ───────────────────────────────────
+  minio:
+    image: minio/minio:latest
+    container_name: ugcbuilder-minio
+    ports:
+      - '9000:9000'
+      - '9001:9001' # MinIO console UI
+    environment:
+      MINIO_ROOT_USER: minioadmin
+      MINIO_ROOT_PASSWORD: minioadmin
+    volumes:
+      - minio_data:/data
+    command: server /data --console-address ':9001'
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── MinIO bucket setup (runs once) ────────────────────────────────────────
+  minio-setup:
+    image: minio/mc:latest
+    container_name: ugcbuilder-minio-setup
+    depends_on:
+      - minio
+    entrypoint: >
+      /bin/sh -c "
+      sleep 5;
+      mc alias set local http://minio:9000 minioadmin minioadmin;
+      mc mb --ignore-existing local/ugcbuilder-uploads-dev;
+      mc mb --ignore-existing local/ugcbuilder-renders-dev;
+      mc mb --ignore-existing local/ugcbuilder-brand-dev;
+      mc anonymous set download local/ugcbuilder-renders-dev;
+      echo 'MinIO buckets ready';
+      exit 0;
+      "
+    networks:
+      - ugcbuilder-net
+
+  # ─── BullMQ Dashboard (Bull Board) ─────────────────────────────────────────
+  # Accessible at http://localhost:3000/admin/queues (via API route)
+
+  # ─── MailHog (local email testing) ─────────────────────────────────────────
+  mailhog:
+    image: mailhog/mailhog:latest
+    container_name: ugcbuilder-mailhog
+    ports:
+      - '1025:1025' # SMTP
+      - '8025:8025' # Web UI
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+  # ─── Adminer (DB UI) ────────────────────────────────────────────────────────
+  adminer:
+    image: adminer:latest
+    container_name: ugcbuilder-adminer
+    ports:
+      - '8080:8080'
+    environment:
+      ADMINER_DEFAULT_SERVER: postgres
+    depends_on:
+      - postgres
+    restart: unless-stopped
+    networks:
+      - ugcbuilder-net
+
+volumes:
+  postgres_data:
+  redis_data:
+  minio_data:
+  uploads_tmp:
+
+networks:
+  ugcbuilder-net:
+    driver: bridge
